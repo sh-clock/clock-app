@@ -77,6 +77,7 @@ import com.best.deskclock.events.Events;
 import com.best.deskclock.settings.PermissionsManagementActivity;
 import com.best.deskclock.settings.SettingsActivity;
 import com.best.deskclock.setup.FirstLaunch;
+import com.best.deskclock.sync.SyncEngine;
 import com.best.deskclock.stopwatch.StopwatchFragment;
 import com.best.deskclock.stopwatch.StopwatchReceiver;
 import com.best.deskclock.timer.TimerService;
@@ -295,6 +296,9 @@ public class DeskClock extends BaseActivity implements FabContainer {
         super.onCreate(savedInstanceState);
 
         restoreStateAfterDebugDeployment();
+
+        // App-start refresh of the clock-v5 sync (no-op when the engine is locked).
+        SyncEngine.requestSync(this);
 
         Intent intent = getIntent();
         if (intent != null) {

@@ -27,6 +27,18 @@ public class PreferencesKeys {
     public static final String KEY_BACKUP_RESTORE_PREFERENCES = "key_backup_restore_preferences";
     public static final String KEY_WIDGET_COLOR_CATEGORY = "key_widget_color_category";
 
+    // **************
+    // ** CLOCK SYNC **
+    // **************
+
+    public static final String KEY_CLOCK_SYNC = "key_clock_sync";
+    public static final String KEY_SYNC_SERVER_URL = "key_sync_server_url";
+    public static final String KEY_SYNC_INVITE = "key_sync_invite";
+    public static final String KEY_SYNC_UNLOCK_PASSWORD = "key_sync_unlock_password";
+    public static final String KEY_SYNC_UNLOCK = "key_sync_unlock";
+    public static final String KEY_SYNC_NOW = "key_sync_now";
+    public static final String KEY_SYNC_STATUS = "key_sync_status";
+
     // ***********
     // ** ABOUT **
     // ***********

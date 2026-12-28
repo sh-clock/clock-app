@@ -29,6 +29,7 @@ import com.best.deskclock.utils.AlarmUtils;
 import com.best.deskclock.utils.FileUtils;
 import com.best.deskclock.utils.LogUtils;
 import com.best.deskclock.utils.Utils;
+import com.best.deskclock.sync.SyncEngine;
 import com.google.android.material.snackbar.Snackbar;
 
 import java.util.Calendar;
@@ -99,6 +100,9 @@ public final class AlarmUpdateHandler {
                 if (newAlarm.enabled) {
                     instance = setupAlarmInstance(newAlarm);
                 }
+
+                // Queue a clock-v5 sync for alarms mirrored from the server.
+                SyncEngine.get(mAppContext).onAlarmSaved(mAppContext, newAlarm);
             }
 
             final AlarmInstance finalInstance = instance;
@@ -130,6 +134,9 @@ public final class AlarmUpdateHandler {
 
             // Update alarm
             alarm.updateAlarm(cr);
+
+            // Queue a clock-v5 sync for alarms mirrored from the server.
+            SyncEngine.get(mAppContext).onAlarmSaved(mAppContext, alarm);
 
             if (minorUpdate) {
                 // Just update the instance in the database and update notifications.
@@ -229,6 +236,10 @@ public final class AlarmUpdateHandler {
                 // Nothing to do here, just return.
                 return;
             }
+
+            // Queue a clock-v5 sync: mirrored rows get a ver-conditioned DELETE.
+            SyncEngine.get(mAppContext).onAlarmDeleted(mAppContext, alarm);
+
             AlarmStateManager.deleteAllInstances(mAppContext, mPrefs, alarm.id);
             final boolean deleted = Alarm.deleteAlarm(mAppContext.getContentResolver(), alarm.id);
 

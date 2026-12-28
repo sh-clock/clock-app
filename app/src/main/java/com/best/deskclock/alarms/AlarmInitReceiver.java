@@ -29,6 +29,7 @@ import com.best.deskclock.controller.Controller;
 import com.best.deskclock.data.DataModel;
 import com.best.deskclock.data.SettingsDAO;
 import com.best.deskclock.provider.AlarmInstance;
+import com.best.deskclock.sync.SyncEngine;
 import com.best.deskclock.utils.LogUtils;
 import com.best.deskclock.utils.NotificationUtils;
 import com.best.deskclock.utils.SdkUtils;
@@ -97,6 +98,9 @@ public class AlarmInitReceiver extends BroadcastReceiver {
             }
 
             dataModel.updateAfterReboot();
+
+            // Refresh the clock-v5 sync state after a reboot (no-op when locked).
+            SyncEngine.requestSync(appContext);
         } else if (ACTION_TIME_CHANGED.equals(action)) {
             // Stopwatch and timer data need to be updated on time change so the reboot
             // functionality works as expected.

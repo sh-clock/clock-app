@@ -106,6 +106,7 @@ public final class SettingsActivity extends CollapsingToolbarBaseActivity {
 
         Preference mInterfaceCustomizationPref;
         Preference mClockSettingsPref;
+        Preference mClockSyncPref;
         Preference mAlarmSettingsPref;
         Preference mTimerSettingsPref;
         Preference mStopwatchSettingsPref;
@@ -228,6 +229,7 @@ public final class SettingsActivity extends CollapsingToolbarBaseActivity {
 
             mInterfaceCustomizationPref = findPreference(KEY_INTERFACE_CUSTOMIZATION);
             mClockSettingsPref = findPreference(KEY_CLOCK_SETTINGS);
+            mClockSyncPref = findPreference(KEY_CLOCK_SYNC);
             mAlarmSettingsPref = findPreference(KEY_ALARM_SETTINGS);
             mTimerSettingsPref = findPreference(KEY_TIMER_SETTINGS);
             mStopwatchSettingsPref = findPreference(KEY_STOPWATCH_SETTINGS);
@@ -287,6 +289,7 @@ public final class SettingsActivity extends CollapsingToolbarBaseActivity {
             switch (pref.getKey()) {
                 case KEY_INTERFACE_CUSTOMIZATION -> animateAndShowFragment(new InterfaceCustomizationFragment());
                 case KEY_CLOCK_SETTINGS -> animateAndShowFragment(new ClockSettingsFragment());
+                case KEY_CLOCK_SYNC -> animateAndShowFragment(new ClockSyncSettingsFragment());
                 case KEY_ALARM_SETTINGS -> animateAndShowFragment(new AlarmSettingsFragment());
                 case KEY_TIMER_SETTINGS -> animateAndShowFragment(new TimerSettingsFragment());
                 case KEY_STOPWATCH_SETTINGS -> animateAndShowFragment(new StopwatchSettingsFragment());
@@ -322,6 +325,8 @@ public final class SettingsActivity extends CollapsingToolbarBaseActivity {
             mInterfaceCustomizationPref.setOnPreferenceClickListener(this);
 
             mClockSettingsPref.setOnPreferenceClickListener(this);
+
+            mClockSyncPref.setOnPreferenceClickListener(this);
 
             mAlarmSettingsPref.setOnPreferenceClickListener(this);
 
