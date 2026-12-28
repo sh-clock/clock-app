@@ -321,7 +321,8 @@ public final class SyncEngine {
 
     @Nullable
     private String runSyncRound() {
-        final String error;
+        // Not a blank final: each catch re-assigns after the try's own assignment.
+        String error;
         try {
             error = doSync();
         } catch (IOException e) {
