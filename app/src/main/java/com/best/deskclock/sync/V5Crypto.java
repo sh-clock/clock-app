@@ -2,8 +2,6 @@
 
 package com.best.deskclock.sync;
 
-import android.util.Base64;
-
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
@@ -231,8 +229,11 @@ public final class V5Crypto {
     }
 
     // ------------------------------------------------------------------
-    // Encodings: lowercase hex, standard padded base64.
+    // Encodings: lowercase hex, standard padded base64 (RFC 4648).
     // ------------------------------------------------------------------
+
+    private static final char[] B64_ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
 
     @NonNull
     public static String toHex(@NonNull byte[] bytes) {
@@ -261,14 +262,83 @@ public final class V5Crypto {
         return bytes;
     }
 
+    /**
+     * Standard base64 with padding and no line wraps (RFC 4648). Self-contained so the
+     * crypto helpers run identically on-device and in plain JVM unit tests; wire-compatible
+     * with the server's btoa() encoding and the JS client's b64encode().
+     */
     @NonNull
     public static String toB64(@NonNull byte[] bytes) {
-        return Base64.encodeToString(bytes, Base64.NO_WRAP);
+        final StringBuilder out = new StringBuilder((bytes.length + 2) / 3 * 4);
+        int i = 0;
+        for (; i + 2 < bytes.length; i += 3) {
+            final int n = ((bytes[i] & 0xFF) << 16) | ((bytes[i + 1] & 0xFF) << 8) | (bytes[i + 2] & 0xFF);
+            out.append(B64_ALPHABET[(n >>> 18) & 0x3F]).append(B64_ALPHABET[(n >>> 12) & 0x3F])
+                .append(B64_ALPHABET[(n >>> 6) & 0x3F]).append(B64_ALPHABET[n & 0x3F]);
+        }
+        final int rem = bytes.length - i;
+        if (rem == 1) {
+            final int n = (bytes[i] & 0xFF) << 16;
+            out.append(B64_ALPHABET[(n >>> 18) & 0x3F]).append(B64_ALPHABET[(n >>> 12) & 0x3F]).append("==");
+        } else if (rem == 2) {
+            final int n = ((bytes[i] & 0xFF) << 16) | ((bytes[i + 1] & 0xFF) << 8);
+            out.append(B64_ALPHABET[(n >>> 18) & 0x3F]).append(B64_ALPHABET[(n >>> 12) & 0x3F])
+                .append(B64_ALPHABET[(n >>> 6) & 0x3F]).append('=');
+        }
+        return out.toString();
     }
 
+    /** Decodes standard padded base64; rejects malformed input. */
     @NonNull
     public static byte[] fromB64(@NonNull String text) {
-        return Base64.decode(text, Base64.NO_WRAP);
+        final int len = text.length();
+        if (len % 4 != 0) {
+            throw new IllegalArgumentException("Invalid base64 length");
+        }
+        // Reject embedded padding and map the alphabet; '=' is only legal at the tail.
+        int padding = 0;
+        while (padding < 2 && len - 1 - padding >= 0 && text.charAt(len - 1 - padding) == '=') {
+            padding++;
+        }
+        final int outLen = len / 4 * 3 - padding;
+        final byte[] out = new byte[outLen];
+        int outPos = 0;
+        int buffer = 0;
+        int bits = 0;
+        for (int i = 0; i < len; i++) {
+            final char c = text.charAt(i);
+            final int sextet;
+            if (c >= 'A' && c <= 'Z') {
+                sextet = c - 'A';
+            } else if (c >= 'a' && c <= 'z') {
+                sextet = c - 'a' + 26;
+            } else if (c >= '0' && c <= '9') {
+                sextet = c - '0' + 52;
+            } else if (c == '+') {
+                sextet = 62;
+            } else if (c == '/') {
+                sextet = 63;
+            } else if (c == '=' && i >= len - 2) {
+                // Padding contributes no bits; the tail must not carry data.
+                continue;
+            } else {
+                throw new IllegalArgumentException("Invalid base64 input");
+            }
+            buffer = (buffer << 6) | sextet;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                if (outPos < outLen) {
+                    out[outPos++] = (byte) (buffer >> bits);
+                } else {
+                    throw new IllegalArgumentException("Invalid base64 padding");
+                }
+            }
+        }
+        if (outPos != outLen) {
+            throw new IllegalArgumentException("Invalid base64 input");
+        }
+        return out;
     }
 
     /** Constant-time byte comparison (never plain ==, §2). */

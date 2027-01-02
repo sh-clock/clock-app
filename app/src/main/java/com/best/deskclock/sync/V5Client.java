@@ -54,13 +54,21 @@ public final class V5Client {
         public final boolean mRetryable;
         /** Authenticated 404 {"error":"not_found"}: the resource does not exist. */
         public final boolean mNotFound;
+        /** 429 that survived the in-client pacing (§5/§16): end the round, retry next sync. */
+        public final boolean mRateLimited;
 
         ApiException(int code, @NonNull String message, boolean staleEpoch, boolean retryable, boolean notFound) {
+            this(code, message, staleEpoch, retryable, notFound, false);
+        }
+
+        ApiException(int code, @NonNull String message, boolean staleEpoch, boolean retryable,
+            boolean notFound, boolean rateLimited) {
             super(message);
             mCode = code;
             mStaleEpoch = staleEpoch;
             mRetryable = retryable;
             mNotFound = notFound;
+            mRateLimited = rateLimited;
         }
 
         @NonNull
@@ -70,17 +78,34 @@ public final class V5Client {
         }
     }
 
+    /** Pacing sleep seam (§5/§16); the production instance is {@link Thread#sleep}. */
+    interface Sleeper {
+        void sleep(long millis) throws InterruptedException;
+    }
+
+    /** §16: Retry-After is clamped to [1, 60] s; absent/garbage values default to 1 s. */
+    static final int RETRY_AFTER_MIN_SECONDS = 1;
+    static final int RETRY_AFTER_MAX_SECONDS = 60;
+    /** 429 pacing: retries of the same request after the initial attempt (JS parity). */
+    static final int MAX_RATE_LIMIT_RETRIES = 3;
+
     private final OkHttpClient mHttp;
     private final String mBaseUrl;
     private final String mAuthUiHex;
+    private final Sleeper mSleeper;
 
     public V5Client(@NonNull String baseUrl, @NonNull String authUiHex) {
+        this(baseUrl, authUiHex, Thread::sleep);
+    }
+
+    V5Client(@NonNull String baseUrl, @NonNull String authUiHex, @NonNull Sleeper sleeper) {
         String url = baseUrl.trim();
         while (url.endsWith("/")) {
             url = url.substring(0, url.length() - 1);
         }
         mBaseUrl = url;
         mAuthUiHex = authUiHex;
+        mSleeper = sleeper;
         mHttp = new OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
@@ -100,31 +125,82 @@ public final class V5Client {
 
     @NonNull
     private JSONObject execute(@NonNull Request request) throws IOException, ApiException {
-        try (Response response = mHttp.newCall(request).execute()) {
-            final int code = response.code();
-            final String body = response.body() == null ? "" : response.body().string();
-            if (code == HTTP_OK) {
-                return body.isEmpty() ? new JSONObject() : new JSONObject(body);
+        int rateRetries = 0;
+        while (true) {
+            final int code;
+            final String body;
+            final String retryAfter;
+            try (Response response = mHttp.newCall(request).execute()) {
+                code = response.code();
+                body = response.body() == null ? "" : response.body().string();
+                retryAfter = response.header("Retry-After");
             }
 
-            final String error = errorField(body);
-            if (code == 400 && "stale_epoch".equals(error)) {
-                throw new ApiException(code, "stale epoch", true, false, false);
+            if (code == 429 && rateRetries < MAX_RATE_LIMIT_RETRIES) {
+                // §5/§16: pace in place — honor Retry-After (default 1 s, clamped to the
+                // minute window) and retry the SAME request up to 3 times before giving up.
+                if (!pace(retryAfterSeconds(retryAfter))) {
+                    throw new ApiException(code, "rate limited", false, true, false, true);
+                }
+                rateRetries++;
+                continue;
             }
-            if (code == 404 && body.isEmpty()) {
-                // L3 silent drop: indistinguishable from an unknown route. Retry later.
-                throw new ApiException(code, "silent drop", false, true, false);
+
+            try {
+                if (code == HTTP_OK) {
+                    return body.isEmpty() ? new JSONObject() : new JSONObject(body);
+                }
+
+                final String error = errorField(body);
+                if (code == 400 && "stale_epoch".equals(error)) {
+                    throw new ApiException(code, "stale epoch", true, false, false);
+                }
+                if (code == 404 && body.isEmpty()) {
+                    // L3 silent drop: indistinguishable from an unknown route. Retry later.
+                    throw new ApiException(code, "silent drop", false, true, false);
+                }
+                if (code == 429) {
+                    // Rate limiting survived the pacing above: surface it so the caller
+                    // can end the round cleanly; it is retried on the next sync (§5).
+                    throw new ApiException(code, "rate limited", false, true, false, true);
+                }
+                if (code == 404) {
+                    throw new ApiException(code, "not found", false, false, true);
+                }
+                throw new ApiException(code, error.isEmpty() ? "request failed" : error, false, false, false);
+            } catch (JSONException e) {
+                throw new IOException("Malformed server response", e);
             }
-            if (code == 429) {
-                // §5: rate limited; clients pace and back off, never fail.
-                throw new ApiException(code, "rate limited", false, true, false);
+        }
+    }
+
+    /**
+     * §5/§16 Retry-After parsing: numeric seconds clamped to [1, 60]; missing,
+     * negative or non-numeric values fall back to the protocol default of 1 s.
+     */
+    static int retryAfterSeconds(@Nullable String headerValue) {
+        if (headerValue != null) {
+            try {
+                final long seconds = Long.parseLong(headerValue.trim());
+                if (seconds >= 0) {
+                    return (int) Math.min(Math.max(seconds, RETRY_AFTER_MIN_SECONDS),
+                        RETRY_AFTER_MAX_SECONDS);
+                }
+            } catch (NumberFormatException ignored) {
+                // Non-numeric (HTTP-date or garbage): the protocol default applies.
             }
-            if (code == 404) {
-                throw new ApiException(code, "not found", false, false, true);
-            }
-            throw new ApiException(code, error.isEmpty() ? "request failed" : error, false, false, false);
-        } catch (JSONException e) {
-            throw new IOException("Malformed server response", e);
+        }
+        return RETRY_AFTER_MIN_SECONDS;
+    }
+
+    /** Sleeps the pacing delay; false when interrupted (the caller then gives up). */
+    private boolean pace(int seconds) {
+        try {
+            mSleeper.sleep(seconds * 1000L);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -343,13 +419,24 @@ public final class V5Client {
                 return;
             }
             final int failures = mFailures.incrementAndGet();
+            final long delay = reconnectDelaySeconds(failures, sJitter.nextDouble());
+            mScheduler.schedule(this::connect, delay, TimeUnit.SECONDS);
+        }
+
+        /**
+         * Jittered reconnect delay (§16): doubling 30 s -> 600 s base, jitter x0.5..x1.5,
+         * then clamped so the delay can never drop below the 30 s floor nor exceed 600 s
+         * (the raw jittered value could previously reach 15 s at the first failure).
+         */
+        static long reconnectDelaySeconds(int failures, double jitter01) {
             long backoff = MIN_BACKOFF_SECONDS;
             for (int i = 1; i < failures && backoff < MAX_BACKOFF_SECONDS; i++) {
                 backoff *= 2;
             }
             backoff = Math.min(backoff, MAX_BACKOFF_SECONDS);
-            final long delay = Math.max(1, (long) (backoff * (0.5 + sJitter.nextDouble())));
-            mScheduler.schedule(this::connect, delay, TimeUnit.SECONDS);
+            final double fraction = 0.5 + Math.min(1.0, Math.max(0.0, jitter01));
+            final long delay = (long) (backoff * fraction);
+            return Math.min(MAX_BACKOFF_SECONDS, Math.max(MIN_BACKOFF_SECONDS, delay));
         }
 
         /** Stops the radar permanently: no further reconnects are scheduled. */

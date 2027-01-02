@@ -87,6 +87,10 @@ public final class SyncEngine {
     private final AtomicBoolean mRunning = new AtomicBoolean(false);
     private final AtomicBoolean mReschedule = new AtomicBoolean(false);
 
+    /** §16: after a paced-out 429, suppress rounds for the remainder of the minute window. */
+    private static final long RATE_LIMIT_COOLDOWN_MS = 60_000L;
+    private volatile long mRateLimitedUntilMs;
+
     private Session mSession;
 
     private SyncEngine(@NonNull Context context) {
@@ -190,6 +194,8 @@ public final class SyncEngine {
             startRadarLocked(session);
         }
 
+        // A fresh unlock clears any 429 cooldown: a new session must sync immediately.
+        mRateLimitedUntilMs = 0L;
         syncNow(null);
         return null;
     }
@@ -303,6 +309,14 @@ public final class SyncEngine {
     }
 
     public void syncNow(@Nullable final SyncCallback callback) {
+        if (System.currentTimeMillis() < mRateLimitedUntilMs) {
+            // §16 cooldown after a paced-out 429: end rounds cleanly, never hammer.
+            if (callback != null) {
+                AppExecutors.getMainThread().post(
+                    () -> callback.onFinished("Rate limited — will retry next sync"));
+            }
+            return;
+        }
         if (!mRunning.compareAndSet(false, true)) {
             // A round is already in flight; request a follow-up round for this call.
             mReschedule.set(true);
@@ -329,7 +343,17 @@ public final class SyncEngine {
             recordResult("Network error: " + e.getMessage());
             error = e.getMessage();
         } catch (V5Client.ApiException e) {
-            if (e.mStaleEpoch) {
+            if (e.mRateLimited) {
+                // §5/§16: the 429 survived the in-client pacing (Retry-After honored,
+                // same row retried up to 3 times). End the round cleanly instead of
+                // hammering: pending rows stay queued and the next sync round — user
+                // action or resume — retries them. Drop any pending follow-up round
+                // so an immediate re-trigger cannot turn into a request storm.
+                mReschedule.set(false);
+                mRateLimitedUntilMs = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS;
+                recordResult("Rate limited — will retry next sync");
+                error = null;
+            } else if (e.mStaleEpoch) {
                 // §5: a stale_epoch PUT means the config epoch moved; refetch /config and
                 // flag the session stale when it truly moved (Type B rotation).
                 refetchAfterStaleEpoch(sessionOfRound());
@@ -654,22 +678,29 @@ public final class SyncEngine {
         return localChanged;
     }
 
-    /** DELETE with one rebase retry (§9): a ver mismatch returns the current envelope. */
+    /** DELETE with one rebase retry (§9); 200 bodies are classified strictly (S52 parity). */
     private boolean pushDelete(@NonNull Session session, @NonNull String almId, long ver)
         throws IOException, V5Client.ApiException {
         JSONObject response = session.mClient.deleteRow(almId, ver);
-        if (response.has("ver")) {
+        V5WritePolicy.DeleteOutcome outcome = V5WritePolicy.interpretDeleteResponse(response);
+        if (outcome == V5WritePolicy.DeleteOutcome.REBASE) {
             // Rebase: the stored ver differs; re-delete against the returned ver once.
-            response = session.mClient.deleteRow(almId, response.optLong("ver", 0));
-            if (response.has("ver")) {
+            response = session.mClient.deleteRow(almId, V5WritePolicy.verOf(response));
+            outcome = V5WritePolicy.interpretDeleteResponse(response);
+            if (outcome == V5WritePolicy.DeleteOutcome.REBASE) {
                 // Still conflicting: keep the pending delete with the new base ver.
-                mStore.markPendingDelete(almId, response.optLong("ver", 0));
+                mStore.markPendingDelete(almId, V5WritePolicy.verOf(response));
                 return false;
             }
         }
-        // 200 {}: gone now or already gone (idempotent).
-        removeLocalMirror(almId);
-        return true;
+        if (outcome == V5WritePolicy.DeleteOutcome.DELETED_OK
+            || outcome == V5WritePolicy.DeleteOutcome.ABSENT_FLOOR) {
+            // Gone now, already gone (idempotent), or absent with the maxver floor kept (§6).
+            removeLocalMirror(almId);
+            return true;
+        }
+        // Unrecognized 200 body (string ver, error object, ...): never success.
+        throw new IOException("DELETE " + almId + ": unrecognized 200 body");
     }
 
     /**
@@ -736,21 +767,27 @@ public final class SyncEngine {
             }
 
             final JSONObject response = session.mClient.putRow(id, ver, ep, nonce, ct);
-            if (response.optBoolean("deleted", false)) {
-                // The row is gone server-side; the manifest pass (§9a R2) drops the mirror.
-                return false;
-            }
-            final long returnedVer = response.optLong("ver", -1);
-            if (returnedVer == ver) {
-                // Accepted; the maxver floor moved to our ver.
+            final V5WritePolicy.PutOutcome outcome = V5WritePolicy.interpretPutResponse(
+                ver, V5Crypto.toB64(nonce), V5Crypto.toB64(ct), response);
+            if (outcome == V5WritePolicy.PutOutcome.STORED) {
+                // Accepted: the body echoes our ver AND nonce AND ct, so the equal-ver
+                // 200 is our own stored envelope, not another writer's row (§9).
                 mStore.record(id, localId, ver, ep);
                 mStore.clearPending(id);
                 return true;
             }
-
-            // Silent rebase (§9): another writer won; re-apply once on top of it
-            // (last-writer-wins per row id).
-            ver = returnedVer + 1;
+            if (outcome == V5WritePolicy.PutOutcome.REBASE_DELETED) {
+                // The row is gone server-side; the manifest pass (§9a R2) drops the mirror.
+                return false;
+            }
+            if (outcome == V5WritePolicy.PutOutcome.REBASE_LIVE) {
+                // Silent rebase (§9): another writer's row (or a same-ver different
+                // envelope) won; re-apply the local intent once on top of it.
+                ver = V5WritePolicy.verOf(response) + 1;
+                continue;
+            }
+            // Unrecognized 200 body: never treat as success.
+            throw new IOException("PUT " + id + ": unrecognized 200 body");
         }
         return false;
     }
